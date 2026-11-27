@@ -1,9 +1,5 @@
 # Lab 2: Від C до Assembly та machine code
 
-Робоче середовище: GitHub Codespaces, Ubuntu, GCC 13.3, GNU Binutils (objdump),
-архітектура x86-64. Будь-який результат зі звіту можна отримати повторно,
-запустивши `gcc` та `objdump` для відповідних файлів `.c` з цього каталогу.
-
 ## 1. Результати експериментів
 
 ### arithmetic.c
