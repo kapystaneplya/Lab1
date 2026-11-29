@@ -1,306 +1,338 @@
-# Lab 3. Побудова програми, ELF та організація пам'яті
+# Lab 4. Processes: PID, system calls, fork, exec, wait
 
-Середовище: GitHub Codespaces, Ubuntu 24.04, gcc 13.3.0, binutils 2.42, glibc 2.39, x86-64.
+Середовище: GitHub Codespaces, Ubuntu 24.04, gcc 13.3.0, strace 6.8, x86-64.
 
-Кожен етап роботи можна повторити, маючи лише вихідні `.c` файли. Проміжні файли `*.i`, `*.s`, `*.o` та скомпільовані executable до репозиторію не потрапляють (їх виключено в `.gitignore`).
+Скомпільовані executable files до репозиторію не потрапляють (їх виключено в `.gitignore`). Крім файлів із рекомендованої структури, для експериментів я написав кілька допоміжних програм: `new_program.c` і `exec_pid.c` (щоб перевірити PID після exec), `zombie_fixed.c` (варіант zombie-експерименту з `wait()`), `fork2.c` і `fork3.c` (щоб порахувати processes після кількох `fork()` поспіль).
 
-## 1. Етапи build pipeline
+Програми, які засинають, я запускав у фоновому режимі (`&`), щоб не відкривати ще один термінал, а стежив за ними через `$!` і `/proc`.
 
-```
-program.c → (gcc -E) → program.i → (gcc -S) → program.s → (gcc -c) → program.o → (linker) → program
-```
+## 1. PID / PPID для декількох instances
 
-| Файл | Етап | Що містить | Чи може CPU виконати безпосередньо? |
-|---|---|---|---|
-| `.c` | source | текст програми мовою C | ні |
-| `.i` | після preprocessor | усе ще C, але `#include` розгорнуто (829 рядків проти 16) | ні |
-| `.s` | після compiler | текст на Assembly x86-64 (Intel syntax) | ні |
-| `.o` | після assembler | machine code в ELF relocatable object, адреси ще не остаточні | ні |
-| executable | після linker | ELF executable (PIE) з machine code, секціями та залежністю від `libc.so.6` | так, після завантаження OS |
+Три екземпляри `process_info` були запущені одночасно:
 
-Що показала команда `file` для `memory_map`:
+| Instance | PID | PPID |
+|---|---|---|
+| Process 1 | 6287 | 1103 |
+| Process 2 | 6288 | 1103 |
+| Process 3 | 6289 | 1103 |
 
-```
-memory_map.c: C source, ASCII text
-memory_map.i: C source, ASCII text
-memory_map.s: assembler source, ASCII text
-memory_map.o: ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV), not stripped
-memory_map:   ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, ... not stripped
-```
+В усіх трьох PPID дорівнює 1103 — це PID мого shell (команда `echo $$` вивела 1103). Отже, батьківським процесом для всіх трьох є shell.
 
-Що ще вдалося помітити:
+`process_info` як executable — це просто файл на диску (`file` показує: ELF 64-bit LSB pie executable, x86-64). PID файлу не належить: його отримує кожен окремий запуск. З одного executable вийшло три різні PID, тому що ОС створила з однієї програми три незалежні processes. **Program** — це файл із кодом, а **process** — запущений екземпляр цієї програми зі своїм PID, пам'яттю та станом.
 
-- У `program.c` всього 16 рядків, а в `program.i` — вже 829. Усе додане — це вміст `stdio.h` і заголовків, які він підключає, вставлений preprocessor. Рядка `#include <stdio.h>` у `program.i` більше немає: на його місці текст самих заголовків.
-- У `program.s` є мітки `add:` (рядок 21) та `main:` (рядок 47).
-- Якщо виконати `cat program.o`, на екрані з'являється нечитабельний набір символів, адже файл бінарний. Тому я використав `head -c 64 program.o | cat -v`. Файл починається з `^?ELF^B^A^A...` — це магічне число `7f 45 4c 46`.
-- Дизасемблювання функції `add` командою `objdump -d -M intel program.o`:
+## 2. Аналіз `/proc/PID`
 
-```
-0:  f3 0f 1e fa    endbr64
-4:  55             push rbp
-5:  48 89 e5       mov  rbp,rsp
-8:  89 7d fc       mov  DWORD PTR [rbp-0x4],edi
-b:  89 75 f8       mov  DWORD PTR [rbp-0x8],esi
-e:  8b 55 fc       mov  edx,DWORD PTR [rbp-0x4]
-11: 8b 45 f8       mov  eax,DWORD PTR [rbp-0x8]
-14: 01 d0          add  eax,edx
-16: 5d             pop  rbp
-17: c3             ret
-```
+Дані для запущеного `process_info` (PID 5601):
 
-- Таблиця symbols у `program.o` (`nm program.o`):
-
-```
-0000000000000000 T add
-0000000000000000 B global_empty
-0000000000000000 D global_value
-0000000000000018 T main
-                 U printf
-```
-
-Літера `T` позначає функцію, визначену в секції `.text`. `D` — глобальна змінна з початковим значенням, `B` — без початкового значення. `U` (undefined) означає, що `printf` у цьому файлі лише використовується, а її реалізація знаходиться деінде.
-
-## 2. Linker error та її виправлення
-
-Команда `gcc -c main.c -o main.o` виконалася без помилок. Далі:
-
-```
-$ gcc main.o -o app
-/usr/bin/ld: main.o: in function `main':
-main.c:(.text+0x17): undefined reference to `calculate'
-collect2: error: ld returned 1 exit status
-```
-
-**Чому компіляція вдалася, а лінкування — ні.** Щоб скомпілювати `main.c`, компілятору вистачає оголошення `int calculate(int a, int b);`: з нього відомо, як викликати функцію. У `main.o` залишається виклик із невизначеним symbol, що й показує `nm main.o` — `U calculate`. Знайти саму реалізацію серед об'єктних файлів і бібліотек мав linker, але її ніде не було.
-
-**Як я це виправив.** Я написав файл `calculate.c`, скомпілював його в `calculate.o` (`nm calculate.o` → `T calculate`) і зібрав програму з обох об'єктних файлів:
-
-```
-$ gcc main.o calculate.o -o app
-$ ./app
-30
-```
-
-У `main.o` символ `calculate` потрібен (`U`), а `calculate.o` його надає (`T`), тож linker зміг поєднати їх між собою.
-
-## 3. Аналіз ELF (`readelf -h program`)
-
-| ELF property | Значення |
+| Інформація | Результат |
 |---|---|
-| Class | ELF64 |
-| Data | 2's complement, little endian |
-| Type | DYN (Position-Independent Executable file) |
-| Machine | Advanced Micro Devices X86-64 |
-| Entry point | 0x1060 |
+| Process name | process_info |
+| PID | 5601 |
+| PPID | 1103 (shell) |
+| State | S (sleeping) |
+| Executable | /workspaces/c-labs/labs/lab04-processes/process_info |
 
-Class ELF64 вказує на 64-бітний формат файлу, а Machine — на архітектуру x86-64 (AMD64). Тип DYN означає PIE, тобто програму можна завантажити за будь-якою адресою. Entry point 0x1060 — це адреса початку секції `.text` (див. розділ 4).
+Також:
 
-## 4. Секції `.text`, `.rodata`, `.data`, `.bss`
+- `cmdline` → `./process_info`;
+- `maps` відображає області address space процесу: сегменти самого executable (`r--p`, `r-xp`, `rw-p`), `[heap]`, `libc.so.6`, `ld-linux-x86-64.so.2` та `[stack]`;
+- після завершення процесу звернення до `/proc/PID` повертало `No such file or directory`. Уперше це вийшло випадково: процес спить лише 30 секунд, а я вводив команди з перервами. Удруге я перевірив це свідомо — після `kill` каталог уже зник.
 
-Інформацію взято з `readelf -S -W program` і `nm program`:
+`/proc/PID` — це не сам process, а лише інтерфейс, через який ядро дає змогу бачити його стан. Саме тому після завершення process каталог пропадає.
 
-| Section | Адреса | Розмір | Що містить (у нашій програмі) |
-|---|---|---|---|
-| `.text` | 0x1060 | 0x142 | machine code: `add` (0x1149), `main` (0x1161) та службовий код старту |
-| `.rodata` | 0x2000 | 0x10 | константи, зокрема рядок формату `"Result: %d\n"` |
-| `.data` | 0x4000 | 0x14 | ініціалізовані змінні: `global_value = 10` (0x4010, `D`) |
-| `.bss` | 0x4014 | 0x0c | неініціалізовані змінні: `global_empty` (0x4018, `B`) |
-
-Змінна `global_value = 10` знаходиться в `.data`, оскільки її початкове значення потрібно записати у файл. `global_empty` потрапила в `.bss`: значення в неї не задано, тож вона за замовчуванням дорівнює нулю. `readelf` показує для `.bss` тип `NOBITS` — у файлі ця секція місця не займає.
-
-Перевірка на програмі `sections.c` (`nm sections`):
+## 3. `write()` через strace
 
 ```
-0000000000004010 D initialized
-0000000000002010 R message
-0000000000004014 d static_initialized
-0000000000004020 b static_uninitialized
-000000000000401c B uninitialized
+$ strace -e write ./hello
+write(1, "Hello from process!\n", 20Hello from process!
+)   = 20
++++ exited with 0 +++
 ```
 
-- Змінні `initialized` і `static_initialized` розміщені в `.data` (0x4010 і 0x4014). Команда `objdump -s -j .data` показує за цими адресами `7b000000` (123) та `c8010000` (456 = 0x1c8), байти записані в порядку little-endian.
-- Змінні `uninitialized` і `static_uninitialized` розміщені в `.bss` (0x401c і 0x4020).
-- Рядок `message` знаходиться в `.rodata` (0x2010, `R`), і `objdump -s -j .rodata` показує там текст `Computer Systems`.
-- Маленькі літери (`d`, `b`) у виводі `nm` позначають `static`-змінні, тобто symbols, видимі лише всередині свого файлу.
+Перший аргумент `1` — file descriptor stdout, другий — буфер із рядком, третій `20` — кількість bytes. Значення після `=` — те, що повернув виклик (записано 20 bytes). Повний вивід `strace ./hello` займає 37 рядків (завантаження loader і libc, mmap тощо), а наприкінці наша програма викликає `write` і `exit_group(0)`. Отже, `printf()` проходить такий ланцюжок: C library → system call `write` → kernel → stdout.
 
-## 5. Експеримент з великою `.bss`
-
-**Прогноз:** я вважав, що файл не стане більшим приблизно на 400 000 bytes. Тоді я пояснював це так: розмір залежить не тільки від самих цифр чи літер, а й від мови запису (наприклад, кирилиця кодується іншою кількістю байтів). Цей прогноз я записав уже після запуску програми.
-
-За завданням треба було замінити `int uninitialized;` на `int large_array[100000];`. Проте `main` виводить значення `uninitialized`, і без цієї змінної програма не скомпілювалася б. Тому я не замінив, а **додав** `large_array` поруч зі старою змінною — на `.bss` це впливає так само.
-
-| | text | data | bss | розмір файлу |
-|---|---|---|---|---|
-| До | 1450 | 608 | 16 | 16144 bytes |
-| Після | 1450 | 608 | 400072 | 16176 bytes (16K) |
-
-Розмір `bss` зріс приблизно на 400 000 bytes (100000 × 4 bytes і трохи на вирівнювання), а `text` та `data` залишилися незмінними. Сам файл при цьому збільшився всього на 32 bytes.
-
-**Пояснення.** Секція `.bss` має тип `NOBITS`: у файлі записано тільки те, скільки нульових байтів потрібно зарезервувати, а самих байтів там немає. Під час запуску OS виділяє під неї пам'ять і заповнює її нулями. Через це обсяг процесу в пам'яті не дорівнює розміру файлу. Ті 32 bytes, на які зріс файл, найімовірніше, припадають на службову інформацію про новий symbol, а не на сам масив.
-
-**Чи справдився прогноз:** висновок «файл не виросте на 400 000 bytes» виявився правильним — приріст склав лише 32 bytes. Однак обґрунтування було неправильним: `large_array` — це не текст, тому кодування символів чи кирилиця тут ролі не грають. Насправді причина в тому, що `.bss` має тип `NOBITS` і у файлі зберігається тільки її розмір, а не нульові байти.
-
-## 6. `ldd` та dynamic linking
+Програма `output.c` (використовує і `printf`, і `write`):
 
 ```
-$ ldd program
-	linux-vdso.so.1 (0x00007ffc8b3fe000)
-	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007750c12a2000)
-	/lib64/ld-linux-x86-64.so.2 (0x00007750c14c3000)
+$ strace -e write ./output          (термінал)
+write(1, "Output using printf\n", 20) = 20
+write(1, "Output using write\n", 19) = 19
+
+$ strace -e write ./output 2>&1 | cat          (stdout у pipe)
+write(1, "Output using write\n", 19) = 19
+write(1, "Output using printf\n", 20) = 20
 ```
 
-Програма `program` залежить від `libc.so.6`, бо саме там міститься реалізація `printf` (у `program.o` вона була позначена як `U`). `/lib64/ld-linux-x86-64.so.2` — це dynamic loader (interpreter, який також згадується у виводі `file program`). Під час запуску він завантажує потрібні бібліотеки та прив'язує до них виклики. `linux-vdso.so.1` — особлива бібліотека, яку надає безпосередньо ядро.
+`printf()` — функція бібліотеки C, яка працює через буфер, а `write()` — лише тонка обгортка над system call. Коли stdout виводиться в термінал, буферизація відбувається порядково, тож `printf` записав рядок відразу. Коли ж stdout спрямовано в pipe, буфер скидається повністю лише наприкінці, тому `printf` віддав свій рядок тільки під час завершення програми — і порядок рядків змінився. З цього видно, що один `printf()` не обов'язково означає один `write` у той самий момент.
 
-Завдяки dynamic linking багато програм можуть спільно використовувати одну копію `libc` і на диску, і в пам'яті. Executable залишається невеликим, а після оновлення бібліотеки програми не потрібно перекомпільовувати.
-
-## 7. Прогноз і результат розміщення змінних
-
-Цей прогноз я теж записав після запуску програм, тому вважати його повноцінним прогнозом не можна. Нижче — що я очікував і що отримав:
-
-| Об'єкт | Мій прогноз | Результат | Збіг? |
-|---|---|---|---|
-| main | code | code (`.text`) | так |
-| global_initialized | data | data (`.data`) | так |
-| global_uninitialized | heap | bss (`.bss`) | ні |
-| static_initialized | data | data (`.data`) | так |
-| static_uninitialized | data | bss (`.bss`) | ні |
-| local | stack | stack | так |
-| dynamic allocation | bss | heap | ні |
-
-Вивід `./memory` (запуск 1):
+## 4. Результат fork() experiment
 
 ```
-Function main: 0x5e2b6eb1a1a9
-Global initialized: 0x5e2b6eb1d010
-Global uninitialized: 0x5e2b6eb1d01c
-Static initialized: 0x5e2b6eb1d014
-Static uninitialized: 0x5e2b6eb1d020
-Local variable: 0x7ffee0eeaecc
-Dynamic allocation: 0x5e2b97e8c2a0
+$ ./fork_basic
+Before fork: PID=9561
+PARENT: PID=9561, child PID=9562, fork returned=9562
+CHILD: PID=9562, PPID=9561, fork returned=0
 ```
 
-**Що означають ці адреси.**
+Parent PID = 9561, Child PID = 9562, Child PPID = 9561.
 
-- Усі чотири змінні `global_*` і `static_*` розташовані поряд: `...d010`, `...d014`, `...d01c`, `...d020`. Порядок такий самий, як у `sections`: спочатку ініціалізовані (`.data`), за ними — неініціалізовані (`.bss`). Обидві секції в пам'яті суміжні.
-- Функція `main` (`...a1a9`) знаходиться в окремій області, ближче до початку образу програми (code, `.text`).
-- Змінна `local` (`0x7ffe…`) дуже далеко від глобальних — вона в stack, тобто в зовсім іншій області.
-- Динамічно виділена пам'ять (`0x5e2b97e8c2a0`) знаходиться вище за образ програми, але не впритул до глобальних змінних, і так само далеко від `local`. Це heap.
-- Отже, address space складається з окремих областей (code, data/bss, heap, stack), а не є одним суцільним блоком.
+Після п'яти запусків підряд стало видно, що ні порядок виводу, ні навіть PPID у child не гарантовані. Тричі з п'яти child показав `PPID=1`: parent встигав завершитися першим, і child переходив під опіку процесу з PID 1. У двох інших запусках PPID дорівнював PID parent. Це доводить, що після `fork()` parent і child — незалежні processes, а черговість їхнього виконання визначає scheduler.
 
-## 8. Концептуальна memory map (`memory_map.c`)
-
-Адреси, отримані за один запуск `./memory_map`:
+`strace -f -e trace=process ./fork_basic`:
 
 ```
-Code/function: 0x64664b2951a9
-Global initialized: 0x64664b298010
-Global uninitialized: 0x64664b29801c
-Static initialized: 0x64664b298014
-Static uninitialized: 0x64664b298020
-String literal: 0x64664b296004
-Heap allocation: 0x6466794412a0
-Stack/local: 0x7ffdca0f38b4
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD ..., child_tidptr=...) = 10872
+[pid 10871] exit_group(0)               = ?
+[pid 10871] +++ exited with 0 +++
+exit_group(0)                           = ?
+```
+
+Тут видно, що C-функція `fork()` насправді використовує system call `clone`, а не `fork` — тобто назва функції в API і назва виклику ядра можуть не збігатися. Число `10872` — це PID child.
+
+## 5. Пояснення значень, що повертає `fork()`
+
+- До виклику `fork()` був 1 process, після успішного виклику їх 2 (parent і child).
+- Parent отримує від `fork()` PID child (`pid > 0`, у моєму запуску це 9562).
+- Child отримує `0`.
+- Рядок `pid_t pid = fork();` виконується один раз, але повертається з нього двічі — окремо в parent і окремо в child. Обидва processes продовжують роботу з цього місця, кожен зі своїм значенням `pid`, і умова `if (pid == 0)` розводить їх по різних гілках.
+
+```
+Process
+   │
+ fork()
+   │
+ ┌─┴──────────┐
+ ▼            ▼
+Parent       Child
+pid > 0      pid == 0
+```
+
+## 6. Результат `fork_memory.c`
+
+Прогноз 1 (fork_memory):
+а) child виведе 200: після fork у нього є власна копія value, яку він сам змінює на 200.
+б) parent виведе 300: він змінює на 300 свою копію.
+в) адреси &value збігатимуться, бо це virtual addresses, кожна у власному address space свого process.
+
+Результат:
+
+```
+Before fork: value=100, address=0x593e2580e010
+PARENT: PID=10354 value=300 address=0x593e2580e010
+CHILD:  PID=10355 value=200 address=0x593e2580e010
+```
+
+У другому запуску всі адреси стали іншими (`0x603e8a04f010`), але в parent і child вони знову збігалися.
+
+Прогноз підтвердився:
+
+- child вивів 200 (parent — 300);
+- адреси `&value` у parent і child **однакові**.
+
+Після `fork()` у parent і child окремі address spaces, тому зміна `value` в parent ніяк не вплинула на child, і навпаки. Те, що в двох processes однакова virtual address, не означає, що вони працюють з одним і тим самим місцем у пам'яті: у кожного process своя таблиця відображення адрес (це стосується теми virtual memory). Через ASLR база змінюється від запуску до запуску, але між parent і child вона однакова.
+
+## 7. `wait()` та exit status
+
+```
+$ ./wait_basic
+PARENT: waiting for child 11686
+CHILD: working...
+CHILD: finished
+PARENT: child finished
+PARENT: child exit status = 42
+```
+
+Поки триває `wait()`, parent заблокований і нічого не робить, доки child не завершиться. Через це рядок `PARENT: child finished` виводиться тільки після `CHILD: finished`. **42** — це не PID, а exit status child (значення з `return 42`). `wait()` записує в `status` закодоване значення, тому для його розбору потрібні макроси: `WIFEXITED(status)` перевіряє, чи child завершився штатно, а `WEXITSTATUS(status)` дістає сам код завершення.
+
+У `launcher` і `process_runner` exit status також відображається: `false` повертає 1, `date` — 0, а для неіснуючої програми (`no_such_program`) після повідомлення `execlp: No such file or directory` статус дорівнює 1.
+
+## 8. Результат exec() experiment
+
+```
+$ ./exec_basic
+Before exec: PID=12303
+Hello from exec!
+```
+
+`perror("execlp")` так і не виконався: якщо `exec()` спрацював успішно, він замінює program image поточного process, і старий код більше не виконується.
+
+Перевірка PID (`exec_pid` запускає `new_program`):
+
+```
+Before exec: PID=13156
+New program PID=13156
+```
+
+| Before exec PID | After exec PID |
+|---|---|
+| 13156 | 13156 |
+
+Висновок: exec не створює нового process (**new process? NO**), натомість запускає нову програму (**new program? YES**), і PID при цьому не змінюється (**same PID? YES**).
+
+## 9. Схема fork → exec → wait
+
+Фактичний запуск `./fork_exec`:
+
+```
+PARENT: PID=14709
+PARENT: created child PID=14710
+CHILD before exec: PID=14710
+Program started by child
+PARENT: child completed
 ```
 
 ```
-Higher addresses
-┌──────────────────────────────────────────┐
-│ Stack                                    │
-│ local                 0x7ffdca0f38b4     │
-├──────────────────────────────────────────┤
-│ ...                                      │
-├──────────────────────────────────────────┤
-│ Heap                                     │
-│ malloc allocation     0x6466794412a0     │
-├──────────────────────────────────────────┤
-│ ...                                      │
-├──────────────────────────────────────────┤
-│ .bss                                     │
-│ static_uninitialized  0x64664b298020     │
-│ global_uninitialized  0x64664b29801c     │
-├──────────────────────────────────────────┤
-│ .data                                    │
-│ static_initialized    0x64664b298014     │
-│ global_initialized    0x64664b298010     │
-├──────────────────────────────────────────┤
-│ .rodata                                  │
-│ "Hello, memory map"   0x64664b296004     │
-├──────────────────────────────────────────┤
-│ .text                                    │
-│ example_function      0x64664b2951a9     │
-└──────────────────────────────────────────┘
-Lower addresses
+Parent
+  │
+fork()
+  │
+┌─┴──────────────┐
+│                │
+Parent         Child
+│                │
+│              exec()
+│                │
+wait()          echo
+│                │
+│              exit
+│                │
+◄────────────────┘
+│
+continue
 ```
 
-Спостереження:
+- `fork()` створює child як копію parent.
+- `exec()` підміняє програму в child (PID залишається тим самим, але тепер виконується `echo`).
+- `wait()` змушує parent дочекатися, поки child завершиться, і отримати його exit status.
 
-- Секції `.text`, `.rodata`, `.data` і `.bss` займають сусідні сторінки пам'яті, від `0x…5000` до `0x…8000`. Разом вони утворюють образ самого executable.
-- Їхній порядок такий самий, як показав `readelf`: `.text` < `.rodata` < `.data` < `.bss`. Адреси `.data` (`…8010` і `…8014`) менші за адреси `.bss` (`…801c` і `…8020`).
-- Heap (`0x6466794412a0`) розташований помітно вище за образ програми — приблизно на 0x2E1A9000 bytes — і відокремлений від нього.
-- Stack (`0x7ffd…`) знаходиться на самому верху, далеко і від heap, і від образу програми.
-- Ця карта концептуальна й не відображає весь address space Linux точно: між областями є великі незайняті проміжки.
-
-## 9. Результати stack / heap
-
-**Чи збігаються адреси між запусками (`./memory`, 3 запуски).**
-
-| | main | global_initialized | local | dynamic |
-|---|---|---|---|---|
-| Run 1 | 0x5e2b6eb1a1a9 | 0x5e2b6eb1d010 | 0x7ffee0eeaecc | 0x5e2b97e8c2a0 |
-| Run 2 | 0x5d50a265c1a9 | 0x5d50a265f010 | 0x7ffd0a15173c | 0x5d50ba27f2a0 |
-| Run 3 | 0x5801e17dd1a9 | 0x5801e17e0010 | 0x7fff7f53e1fc | 0x5801f4db02a0 |
-
-Ні, при кожному запуску адреси інші. Це не збій, а робота ASLR. Варто звернути увагу, що кінцівки адрес (`...1a9`, `...010`, `...2a0`) в усіх трьох запусках однакові: випадковою є лише базова адреса, а взаємне розміщення об'єктів усередині програми не змінюється.
-
-**Stack (`./stack`):**
+## 10. Результат zombie experiment
 
 ```
-level1: &a = 0x7ffecfbc3354
-level2: &b = 0x7ffecfbc3334
-level3: &c = 0x7ffecfbc3314
+$ ./zombie &
+PARENT: PID=17529, child=17531
+CHILD: PID=17531, exiting now
+$ ps -o pid,ppid,state,cmd --ppid 17529
+    PID    PPID S CMD
+  17531   17529 Z [zombie] <defunct>
 ```
 
-З кожним вкладеним викликом адреса змінюється: вона **зменшується** на 0x20 (32 bytes) на кожному рівні. Отже, stack зростає в напрямку менших адрес. Це відповідає моделі stack на x86-64 у моєму середовищі, але вважати це загальним правилом для будь-якої ISA чи ABI я не можу.
+Child (17531) вже завершив роботу, але parent (17529) спить і `wait()` не викликав. Тому child перебуває у стані `Z` (zombie, `<defunct>`), а parent — у стані `S` (sleeping).
 
-**Heap (`./heap`):**
-
-**Прогноз:** я припускав, що адреси `a, b, c` не підуть одна за одною (прогноз записано після запуску).
+Варіант із `wait()` (`zombie_fixed`):
 
 ```
-a: 0x617754bc22a0
-b: 0x617754bc22c0
-c: 0x617754bc22e0
+PARENT: PID=18517, child=18518
+PARENT: child collected, sleeping
+$ ps -o pid,ppid,state,cmd --ppid 18517
+    PID    PPID S CMD
 ```
 
-У цьому запуску адреси зростали з однаковим кроком 0x20 (32 bytes), хоча `sizeof(int)` дорівнює лише 4. Причина в тому, що allocator додає до кожного блоку службові дані та вирівнювання. Це не гарантує, що `malloc` завжди видаватиме послідовні адреси, — така поведінка властива конкретному allocator у цьому середовищі. Важливіше інше: адреси heap (`0x6177…`) лежать в іншій області, ніж адреси stack (`0x7ffe…`).
+Тут дочірнього process у списку вже немає: parent отримав його exit status, і запис про child було видалено.
 
-**Чи справдився прогноз:** ні. У цьому запуску адреси йшли підряд із рівним кроком 0x20. Утім, це особливість allocator у моєму середовищі — `malloc` послідовних адрес не гарантує.
+Zombie не виконує жодних instructions і не займає CPU. Це лише запис про завершений process, який залишається, поки parent не забере status через `wait()`.
 
-## 10. Відповіді на контрольні питання
+## 11. Process tree для двох `fork()`
 
-1. **Основні етапи:** preprocessing → compilation → assembly → linking → (завантаження в пам'ять і виконання у вигляді process).
-2. **Preprocessor** опрацьовує директиви (`#include`, `#define`): вставляє вміст заголовків і розкриває макроси. На виході отримуємо `.i`, який досі є кодом на C.
-3. **Compiler** перекладає C у код Assembly (`.s`) для певної ISA.
-4. **Assembler** перетворює Assembly на machine code і записує його в object file (`.o`).
-5. **Object file** містить machine code, дані, таблицю symbols та відомості для linker (relocations). Остаточних адрес у ньому ще немає.
-6. **Linker** поєднує object files і бібліотеки, зіставляє посилання на symbols з їхніми визначеннями та формує executable.
-7. **`undefined reference`** виникає, коли linker не може знайти визначення symbol, який використовується в програмі (як `calculate` у `main.o`).
-8. **Symbol** — це ім'я функції чи змінної в object file або executable. Він може бути визначений у цьому файлі (`T`, `D`, `B`) або очікуватися ззовні (`U`).
-9. **Header** містить оголошення (прототипи, типи), потрібні compiler. **Library** містить уже скомпільовану реалізацію, потрібну linker. Сам header реалізації `printf` не містить.
-10. **ELF** — формат виконуваних і об'єктних файлів у Linux, що складається із заголовка, секцій і сегментів.
-11. **`.text`** зберігає machine code програми (у нашому випадку `add` і `main`).
-12. **`.rodata`** зберігає дані лише для читання: константи та рядкові літерали (`"Computer Systems"`, рядок формату для `printf`).
-13. **`.data`** зберігає глобальні та статичні змінні з початковими значеннями, які записані у файлі. **`.bss`** зберігає неініціалізовані (нульові) змінні: у файлі є тільки її розмір, а пам'ять виділяється під час запуску.
-14. Тому що для `.bss` у файлі записано лише розмір, а не вміст. Файл `sections` збільшився всього на 32 bytes, тоді як `bss` — приблизно на 400 000.
-15. **`ldd`** показує, які shared libraries потрібні executable і де вони розташовані (`libc.so.6`, loader).
-16. **Executable** — це файл на диску. **Process** — це запущена програма, яка має PID, власний address space, stack і heap. Один executable можна запустити кількома процесами одночасно.
-17. **Local variables** концептуально розміщуються в stack. У нашому експерименті їхні адреси мали вигляд `0x7ffe…`.
-18. **Heap** призначений для динамічної пам'яті (`malloc`), розмір і час життя якої визначаються вже під час виконання програми.
-19. **Stack** виділяється та звільняється автоматично разом із викликами функцій і зростає в бік менших адрес (у нашому середовищі). **Heap** програма контролює сама (`malloc`/`free`), і він розташований в іншій частині address space.
-20. Через **ASLR**: при кожному запуску OS випадково вибирає базові адреси областей процесу, що ускладнює використання вразливостей. У нас змінювалися адреси `main`, глобальних змінних, local і heap.
-21. **Temporal locality**: дані, до яких щойно зверталися, найімовірніше, знадобляться знову найближчим часом (наприклад, лічильник циклу).
-22. **Spatial locality**: після звернення до певної адреси, найімовірніше, наступними будуть сусідні адреси (наприклад, при послідовному обході масиву).
+**Прогноз:** після двох `fork()` `printf` виконається 4 рази, а після трьох — 8 разів, бо кожен `fork()` подвоює кількість processes.
 
-## 11. Висновок
+Результат (`fork2`, виводяться PID і PPID):
 
-У цій лабораторній роботі я покроково пройшов шлях від `program.c` до executable і з'ясував, чим відрізняються файли `.c`, `.i`, `.s`, `.o` та ELF. Помилка linker `undefined reference` наочно показала, яку роль відіграють symbols і linker. В ELF-файлі я знайшов секції `.text`, `.rodata`, `.data`, `.bss` і перевірив, у яких із них опинилися мої змінні. Експеримент із `large_array` довів, що `.bss` майже не впливає на розмір файлу, але збільшує обсяг пам'яті процесу. Порівняння адрес у програмах `memory`, `stack` і `heap` показало, що через ASLR розташування code, data/bss, heap і stack змінюється з кожним запуском.
+```
+PID=20617 PPID=1103
+PID=20619 PPID=20617
+PID=20620 PPID=20617
+PID=20621 PPID=20619
+```
+
+`printf` спрацював 4 рази, тобто **прогноз підтвердився**.
+
+```
+shell (1103)
+  └── 20617  (початковий process)
+        ├── 20619  (child від першого fork)
+        │     └── 20621  (child 20619 від другого fork)
+        └── 20620  (child 20617 від другого fork)
+```
+
+Після першого `fork()` існує 2 processes, і кожен із них виконує другий `fork()` — разом виходить 4. Для трьох `fork()` програма `fork3` вивела 8 рядків, що теж **збігається з прогнозом**.
+
+## 12. Аналіз `process_runner`
+
+Програма приймає ім'я іншої програми як аргумент, виводить PID parent і викликає `fork()`. У child вона виводить PID і PPID, а потім запускає вказану програму через `execlp`. Parent виводить PID child, чекає на нього через `waitpid()`, визначає, як саме завершився child (`WIFEXITED`, `WIFSIGNALED`), і працює далі. Помилки `fork`, `exec` і `waitpid` обробляються за допомогою `perror`.
+
+Результати:
+
+```
+$ ./process_runner date
+Parent PID: 21548
+Creating child...
+Parent: created child with PID 21549
+Child PID: 21549
+Child PPID: 21548
+Executing: date
+Sat Nov 14 12:29:49 UTC 2026
+Child 21549 completed
+Exit status: 0
+Parent continues
+```
+
+- `./process_runner false` → `Exit status: 1`;
+- `./process_runner no_such_program` → child вивів `execlp: No such file or directory` і завершився зі статусом 1, що parent і показав;
+- `./process_runner` без аргументу → `Usage: ./process_runner <program>`.
+
+Три фрагменти виводу `strace -f -e trace=process ./process_runner date`:
+
+1. **Створення process:**
+
+```
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD ..., child_tidptr=...) = 22197
+```
+
+2. **Запуск нового program image:**
+
+```
+[pid 22197] execve("/usr/bin/date", ["date"], ...) = 0
+```
+
+До цього `execlp` по черзі перевіряв каталоги зі змінної `PATH`, і кожна спроба (`/usr/local/bin/date` тощо) закінчувалася `ENOENT (No such file or directory)`, доки не було знайдено `/usr/bin/date`.
+
+3. **Очікування та завершення child:**
+
+```
+[pid 22196] wait4(22197, ... <unfinished ...>
+[pid 22197] exit_group(0)               = ?
+<... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 22197
+```
+
+Відповідність функцій і system calls: `fork()` → `clone`, `execlp()` → `execve`, `waitpid()` → `wait4`.
+
+## 13. Відповіді на контрольні питання
+
+1. **Program** — файл із кодом, що зберігається на диску. **Process** — запущений екземпляр програми, який має PID, власний address space і стан.
+2. **PID** — унікальний номер, що ідентифікує process.
+3. **PPID** — PID батьківського process, який створив цей process.
+4. Тому що кожен запуск породжує новий process зі своїм PID (три запуски `process_info` у мене отримали PID 6287, 6288 і 6289).
+5. `/proc/PID` відображає внутрішній стан process (name, state, cmdline, maps, exe). Це лише засіб для спостереження, а не сам process.
+6. **System call** — звернення програми до kernel з проханням виконати привілейовану операцію (наприклад, `write`).
+7. Звичайна функція виконується в user space (як `printf` у бібліотеці), а system call передає керування kernel. Зрештою `printf` викликає `write`.
+8. `strace` відстежує system calls, які виконує програма (`write`, `clone`, `execve`, `wait4` та інші).
+9. `fork()` створює новий process (child), який є копією поточного.
+10. Після одного успішного `fork()` маємо 2 processes.
+11. Щоб програма могла зрозуміти, де вона виконується: у child `fork()` повертає 0, а в parent — PID child.
+12. Parent отримує PID child.
+13. Ні. Після `fork()` у parent і child власні копії змінної: у моєму експерименті в parent було 300, а в child — 200.
+14. Тому що virtual address має сенс лише в межах address space конкретного process. Однакове число в parent і child відповідає різним ділянкам пам'яті кожного з них (тема virtual memory).
+15. `exec()` замінює програму, яку виконує поточний process, на нову.
+16. Ні, process залишається тим самим — змінюється тільки program image.
+17. PID лишається незмінним (у моєму експерименті 13156 і до, і після).
+18. `wait()` змушує parent дочекатися завершення child і забирає його exit status, щоб child не залишився zombie.
+19. **Exit status** — код завершення process (наприклад, 42 у `wait_basic`), за яким можна визначити, чи програма завершилася успішно.
+20. **Zombie** — child, який уже завершився, але parent ще не забрав його exit status через `wait()`. У `ps` він позначається станом `Z`.
+21. Ні, zombie вже не виконується — він лише займає запис у таблиці processes.
+22. **Ready** — process готовий до виконання й очікує на CPU. **Running** — виконується на CPU зараз. **Waiting** — очікує на подію (таймер, I/O) і CPU не потребує. В експерименті `sleep()` дав стан `S (sleeping)` і `%CPU` = 0.0.
+23. Після `fork()` parent і child — незалежні processes, і порядок їхнього виконання визначає scheduler. У моїх запусках `PPID` у child іноді дорівнював PID parent, а іноді був 1.
+24. Shell працює саме так: через `fork()` створює child, у якому `exec()` запускає введену команду, а сам shell як parent чекає її завершення через `wait()`. Цю модель відтворюють `launcher` і `process_runner`.
+
+## 14. Висновок
+
+У цій лабораторній роботі я розібрався, чим program відрізняється від process: з одного executable ОС може створити кілька processes з різними PID. За допомогою `/proc` і `strace` я спостерігав стан процесів і system calls, які вони виконують: `printf` у підсумку приводить до `write`, `fork()` — до `clone`, `exec()` — до `execve`, `wait()` — до `wait4`. Експеримент `fork_memory` показав, що parent і child мають окремі address spaces, хоча адреси змінних у них однакові. На прикладі `exec()` я переконався, що PID зберігається, а програма змінюється. Експеримент із zombie пояснив, чому parent повинен викликати `wait()`. Мої прогнози щодо `fork_memory`, а також двох і трьох `fork()` збіглися з результатами, і експерименти їх підтвердили.
