@@ -1,349 +1,426 @@
-# Lab 6. Virtual memory, file descriptors and I/O
+# Lab 7. Pipes, redirection, signals і mini-shell
 
-Середовище: GitHub Codespaces, Ubuntu 24.04, gcc 13.3.0, strace 6.8, x86-64. Розмір сторінки (`getconf PAGE_SIZE`) — 4096 bytes.
+У цій лабораторній роботі я поєднав знання з попередніх тем (processes, file descriptors, I/O) і написав невеликий shell. Головна думка роботи: shell не входить до складу ядра. Це звичайна програма в user space, побудована із системних викликів `fork()`, `execvp()`, `waitpid()`, `pipe()`, `dup2()`, `open()`, `close()` і signals.
 
-Скомпільовані executable files і згенеровані тестові файли до репозиторію не потрапляють (їх виключено в `.gitignore`). Крім рекомендованих файлів, я написав `file_offset_lseek.c` (варіант із `lseek()`) і `buffering_flush.c` (варіант із `fflush()`).
+Середовище: GitHub Codespaces (Ubuntu 24.04), gcc 13.3.0, strace 6.8. Усі програми компілювалися з прапорцями `-Wall -Wextra`.
 
-Прогнози я записував уже після запуску програм, а не до нього, тому повноцінними прогнозами їх вважати не можна. Для прогнозу 4 (buffering) прогнозу немає.
+## Файли
 
-# Частина I. Virtual memory
-
-## 1. Адреси з `memory_layout.c`
-
-| Об'єкт | Run 1 | Run 2 | Run 3 |
-|---|---|---|---|
-| function | 0x654bfd1581c9 | 0x5ce0950ab1c9 | 0x5fd8220b51c9 |
-| initialized global | 0x654bfd15b010 | 0x5ce0950ae010 | 0x5fd8220b8010 |
-| uninitialized global | 0x654bfd15b01c | 0x5ce0950ae01c | 0x5fd8220b801c |
-| static | 0x654bfd15b014 | 0x5ce0950ae014 | 0x5fd8220b8014 |
-| heap allocation | 0x654c239d52a0 | 0x5ce0d4bae2a0 | 0x5fd8385f52a0 |
-| local variable | 0x7ffd8456d80c | 0x7ffd9cc1ea4c | 0x7fffea4cfe8c |
-
-**Прогноз:** `uninitialized global`, `initialized global` і `static` розташовані поруч, а від запуску до запуску адреси змінюються.
-
-Аналіз:
-
-- **Поруч розташовані** `initialized global`, `static` і `uninitialized global` (`…b010`, `…b014`, `…b01c`) — вони відрізняються лише на кілька байтів. `function` теж неподалік (різниця приблизно 0x2e47 = 11 847 bytes), оскільки це та сама область образу програми.
-- Адреса **heap** (`0x654c239d52a0`) помітно відрізняється від адрес global змінних: вона більша приблизно на `0x2687a290` (близько 645 MB).
-- **Stack** (`0x7ffd…`) знаходиться в зовсім іншій, значно вищій області.
-- **Від запуску до запуску адреси різні** (ASLR), але їхні закінчення (`…1c9`, `…010`, `…01c`, `…014`, `…2a0`) не змінюються: випадковою є тільки база, а взаємне розміщення об'єктів в образі програми зберігається.
-
-**Чи справдився прогноз:** так. Три змінні дійсно розміщені поруч (`…b010`, `…b014`, `…b01c`), а база адрес щоразу інша (ASLR).
-
-Програма виводить **virtual addresses** в address space process, а не безпосередні адреси в physical RAM.
-
-## 2. Зіставлення адрес з `/proc/PID/maps`
-
-Запуск `memory_maps` (PID 14893) вивів:
-
-```
-main: 0x55a5f6bbf229
-global: 0x55a5f6bc2010
-heap: 0x55a61825e2a0
-stack: 0x7ffdcec6acac
-```
-
-Фрагмент `/proc/PID/maps`:
-
-```
-55a5f6bbe000-55a5f6bbf000 r--p ... memory_maps
-55a5f6bbf000-55a5f6bc0000 r-xp ... memory_maps
-55a5f6bc0000-55a5f6bc1000 r--p ... memory_maps
-55a5f6bc1000-55a5f6bc2000 r--p ... memory_maps
-55a5f6bc2000-55a5f6bc3000 rw-p ... memory_maps
-55a61825e000-55a61827f000 rw-p 00000000 00:00 0   [heap]
-77f6d1776000-77f6d179e000 r--p ... libc.so.6
-77f6d179e000-77f6d1927000 r-xp ... libc.so.6
-...
-7ffdcec4b000-7ffdcec6d000 rw-p 00000000 00:00 0   [stack]
-```
-
-| Об'єкт | Адреса | Mapping, у який вона потрапляє |
-|---|---|---|
-| main | 0x55a5f6bbf229 | `55a5f6bbf000-55a5f6bc0000 r-xp` (code executable) |
-| global | 0x55a5f6bc2010 | `55a5f6bc2000-55a5f6bc3000 rw-p` (writable data executable) |
-| heap | 0x55a61825e2a0 | `55a61825e000-55a61827f000 rw-p [heap]` |
-| stack | 0x7ffdcec6acac | `7ffdcec4b000-7ffdcec6d000 rw-p [stack]` |
-
-Так, адреса `heap` потрапляє в межі `[heap]` (цей mapping має розмір 0x21000 = 132 KiB), а адреса `stack` — у межі `[stack]`. Крім того, у maps присутні shared libraries (`libc.so.6`, `ld-linux-x86-64.so.2`) і службові області `[vvar]`, `[vdso]`, `[vsyscall]`.
-
-**Memory permissions.** Code має права `r-x`, дані — `rw-`, константні дані — `r--`. Code не потребує права на запис, бо програма не повинна переписувати власні instructions (інакше помилка чи атака могли б підмінити код). Дані не потребують права на виконання, щоб записане програмою чи зловмисником не могло запуститися як код. Саме це і є memory protection: права доступу встановлюються для кожної сторінки, а `p` позначає private mapping.
-
-## 3. Page size, page number, offset
-
-`getconf PAGE_SIZE` і `./page_size`: **4096 bytes**.
-
-Для адреси `initialized global` із Run 1 (`0x654bfd15b010`):
-
-```
-Page Number = A / 4096 = 0x654bfd15b  (27191660891)
-Offset      = A % 4096 = 0x10         (16)
-```
-
-Отже, адреса ділиться на номер сторінки (усі біти, окрім 12 молодших) і зсув усередині сторінки. Саме тому закінчення адрес `…010`, `…01c` між запусками не змінюються: змінюється тільки номер сторінки, а offset усередині неї залишається тим самим.
-
-## 4. VmSize / VmRSS до і після touching memory
-
-`heap_growth` (запуск 1):
-
-| | VmSize | VmRSS |
-|---|---|---|
-| До touch (t = 1 s) | 105092 kB | 1680 kB |
-| Після touch (t = 4 s) | 105092 kB | 104076 kB |
-
-Другий запуск показав те саме: `VmRSS` 1712 kB → 104108 kB.
-
-**Прогноз:** пам'ять зросте, оскільки в неї додаються дані.
-
-`VmSize` (virtual size) враховує ці 100 MB одразу після `malloc(100 MB)` (105092 kB), а `VmRSS` (фактично зайнята RAM) залишилася на рівні приблизно 1.7 MB. Коли програма записала дані в кожну сторінку (з кроком 4096 bytes), `VmRSS` зросла приблизно на 102 396 kB — майже точно на 100 MiB (102 400 kB), оскільки кожна «торкнута» сторінка вперше отримала physical frame.
-
-Висновок: `malloc(100 MB)` тільки резервує virtual address space, а physical RAM виділяється пізніше — при першому зверненні до сторінки (page fault). Крім того, адреса виділеного блоку (`0x714c9948f010`) знаходиться не поруч із `[heap]`: найімовірніше, для великого блоку allocator створив окремий mmap-mapping.
-
-**Чи справдився прогноз:** частково. `VmRSS` дійсно зросла, але не після `malloc(100 MB)`, а тільки після запису в кожну сторінку. Коли я писав прогноз, то не розрізняв ці два моменти: `malloc` резервує лише virtual memory.
-
-## 5. Invalid memory access
-
-```
-$ ./invalid_memory
-About to access invalid memory
-Segmentation fault (core dumped)
-exit code: 139
-```
-
-Кінець виводу `strace ./invalid_memory`:
-
-```
-write(1, "About to access invalid memory\n", 31...) = 31
---- SIGSEGV {si_signo=SIGSEGV, si_code=SEGV_MAPERR, si_addr=NULL} ---
-+++ killed by SIGSEGV (core dumped) +++
-```
-
-Process намагається записати дані за virtual address 0. Для цієї адреси не існує дійсного mapping, тож hardware (MMU) генерує fault, kernel його обробляє і надсилає process фатальний сигнал `SIGSEGV`. Код завершення 139 = 128 + 11 (номер сигналу). Останній `printf` так і не виконався.
-
-- OS забороняє запис за адресою 0, оскільки вона не належить жодному mapping process.
-- Це захищає систему: помилка в одній програмі не може довільно змінити пам'ять іншого process чи kernel.
-- Segmentation fault не свідчить про фізичну несправність RAM. Це логічна помилка звернення до адреси, яка не відображена.
-
-Core dump після запуску не залишився (до репозиторію він не додається).
-
-# Частина II. File descriptors та I/O
-
-## 6. Результат `/proc/PID/fd`
-
-`fd_observer` (PID 27479):
-
-```
-0  -> /dev/pts/1
-1  -> /dev/pts/1
-2  -> /dev/pts/1
-26 -> /dev/pts/ptmx
-27 -> /home/codespace/.vscode-remote/data/logs/.../mcpGateway.log
-```
-
-Дескриптори 26 і 27 моя програма не відкривала: найімовірніше, термінал успадкував їх від середовища VS Code.
-
-## 7. Пояснення 0 / 1 / 2
-
-`standard_fds` вивів `STDIN = 0`, `STDOUT = 1`, `STDERR = 2`. Це стандартні дескриптори кожного process: stdin (введення), stdout (виведення) і stderr (повідомлення про помилки). У моєму Codespace усі три посилаються на `/dev/pts/1` — pseudo-terminal, тобто емульований, а не фізичний термінал.
-
-## 8. Результат `open_file.c`
-
-```
-Opened file descriptor: 3
-...
-3 -> /workspaces/c-labs/labs/lab06-memory-io/example.txt
-```
-
-Новий файл отримав fd 3, бо дескриптори 0, 1 і 2 уже зайняті. Проте розраховувати на те, що `open()` завжди повертатиме 3, не можна: kernel видає наступний вільний дескриптор.
-
-## 9. Pathname проти file descriptor
-
-`"example.txt"` — це pathname, тобто рядок, за яким kernel шукає файл. Після `open()` процес отримує число (fd, у цьому випадку 3), яке слугує «ручкою» відкритого файлу в таблиці process. Далі `read()` і `write()` працюють уже з дескриптором, і pathname повторно передавати не потрібно.
-
-```
-"example.txt" ──open()──► Kernel ──► fd 3
-```
-
-`write_file`: запитано 19 bytes, записано 19 bytes, у `output.txt` з'явився рядок `Hello from write()`.
-
-## 10. File offset та `lseek()`
-
-```
-$ ./file_offset
-First: [Compu]
-Second: [ter S]
-
-$ ./file_offset_lseek
-First: [Compu]
-Second: [Compu]
-```
-
-**Прогноз:** ні, другий `read()` не прочитає ще раз ті самі перші п'ять bytes.
-
-Другий `read()` починає з поточної позиції: після першого читання offset змістився на 5, тому зчитано наступні 5 bytes, а не ті самі. Після `lseek(fd, 0, SEEK_SET)` offset повернувся на початок файлу, і другий `read()` знову отримав `Compu`.
-
-**Чи справдився прогноз:** так. Другий `read()` прочитав наступні п'ять bytes (`ter S`), бо після першого `read()` file offset змістився на 5.
-
-Sequential access — послідовне читання, коли offset рухається вперед автоматично. Random access — програма сама переставляє offset (`lseek`) у потрібне місце й читає звідти.
-
-## 11. Короткий strace для I/O
-
-`strace -e trace=openat,read,write,close ./read_file` (фрагмент):
-
-```
-openat(AT_FDCWD, "input.txt", O_RDONLY) = 3
-read(3, "Computer Systems", 16) = 16
-write(1, "Computer Systems", 16) = 16
-read(3, "\nOperating Syste", 16) = 16
-write(1, "\nOperating Syste", 16) = 16
-read(3, "ms\n", 16) = 3
-write(1, "ms\n", 3) = 3
-read(3, "", 16) = 0
-close(3) = 0
-```
-
-Відповідність коду: `open()` повернув fd 3; далі цикл повторює `read` (буфер 16 bytes) і `write` у stdout; коли `read` повернув 0 (EOF), цикл завершився; наприкінці — `close(3)`. Розмір файлу — 36 bytes: 16 + 16 + 3 + EOF.
-
-## 12. stdout / stderr і redirection
-
-```
---- без redirection ---
-Normal output
-Error output
---- stdout у файл ---
-Error output                       (на екран)
-вміст normal.txt: Normal output
---- stderr у файл ---
-Normal output                      (на екран)
-вміст error.txt: Error output
-```
-
-З `> normal.txt` звичайний вивід потрапив у файл, а повідомлення про помилку залишилося на екрані. З `2> error.txt` — навпаки. Програма в обох випадках пише у fd 1 і fd 2, але shell ще до її запуску змінює ресурс, на який вказує дескриптор: замість fd 1 → terminal стає fd 1 → `normal.txt`. Сам код програми при цьому змінювати не потрібно.
-
-## 13. Buffering: `printf()` проти `write()`, `fflush()`
-
-```
-$ ./buffering
-DABC
-$ strace -e write ./buffering
-write(1, "D", 1D) = 1
-write(1, "ABC", 3ABC) = 3
-
-$ ./buffering_flush
-ABCD
-$ strace -e write ./buffering_flush
-write(1, "ABC", 3ABC) = 3
-write(1, "D", 1D) = 1
-```
-
-**Прогноз:** відсутній.
-
-Три виклики `printf()` не перетворилися на три `write()`: літери `A`, `B`, `C` залишалися в stdio buffer і були записані одним `write(1, "ABC", 3)` тільки під час завершення програми. Натомість `write(1, "D", 1)` звертається до kernel напряму, тому D з'явилася першою. `fflush(stdout)` примусово скидає stdio buffer ще до `write("D")`, і порядок стає ABCD.
-
-Висновок: коли в програмі використовуються різні рівні буферизації, порядок команд у коді не обов'язково збігається з порядком, у якому з'являється вивід.
-
-## 14. Реалізація та перевірка `file_copy`
-
-`file_copy.c` використовує лише `open()`, `read()`, `write()` і `close()` (без `fopen`, `fread`, `fwrite` чи `system("cp")`). Як він працює:
-
-- перевіряє кількість аргументів (`Usage: ...`);
-- відкриває source (`O_RDONLY`), а потім destination (`O_WRONLY | O_CREAT | O_TRUNC`, 0644); якщо destination відкрити не вдалося, закриває source;
-- читає дані блоками по 4096 bytes (`BUFFER_SIZE`);
-- кожен прочитаний блок записує в циклі, що враховує **partial write**: якщо `write()` записав менше, ніж запитано, запис продовжується з `buffer + total_written`;
-- повторює `read`/`write`, якщо виклик перервано (`EINTR`);
-- перевіряє помилки `open`, `read`, `write` і `close` та в разі будь-якої з них повертає `EXIT_FAILURE`.
-
-Результати перевірки:
-
-| Тест | Результат |
+| Файл | Призначення |
 |---|---|
-| `./file_copy source.txt destination.txt` | exit 0, `cmp` без виводу, exit 0 |
-| `./file_copy file_copy copy_of_file_copy` (binary) | exit 0, `cmp` exit 0 |
-| порожній файл | exit 0, `cmp` exit 0 |
-| без аргументів | `Usage: ./file_copy <source> <destination>`, exit 1 |
-| неіснуючий source | `open source: No such file or directory`, exit 1 |
-| неможливий destination (`/no_such_dir/out.txt`) | `open destination: No such file or directory`, exit 1 |
+| `pipe_basic.c` | pipe всередині одного процесу |
+| `pipe_processes.c` | pipe між parent і child |
+| `pipe_no_close.c` | експеримент із незакритим write end (дві збірки: `-DCLOSE_UNUSED` і без нього) |
+| `dup2_output.c` | перенаправлення stdout у файл |
+| `redirect_exec.c` | `fork` + `dup2` + `execvp("ls -l")` у файл |
+| `pipeline.c` | `ls -l \| wc -l` вручну |
+| `signal_int.c` | handler для SIGINT через `sigaction()` |
+| `sigaction_kill.c` | додатковий файл: спроба встановити handler для SIGKILL |
+| `signal_parent_child.c` | SIGTERM від parent до child (дві збірки: default і `-DCUSTOM_HANDLER`) |
+| `mini_shell.c` | фінальний mini-shell |
 
-Один і той самий цикл копіює як текстовий файл, так і binary executable, бо на цьому рівні програма оперує **bytes**, а «текст» не є для неї якимось окремим видом даних.
+## Прогнози
 
-## 15. strace для `file_copy`
+- **Прогноз 1:** не записував.
+- **Прогноз 2:** у варіанті А буде видно технічну причину завершення (що саме «впало», який сигнал), а у варіанті Б — власний статус завершення.
+- **Прогноз 3** (SIGKILL для `signal_int`): я припускав, що ядро не дозволить просто так перехопити цей сигнал, але не знав, як на це відреагує shell.
+
+Прогнози 2 і 3 за змістом збіглися з результатами експериментів. Детально результати описано нижче у відповідних розділах.
+
+---
+
+## 1. Read end і write end pipe
+
+Виклик `pipe(pipefd)` створює буфер у ядрі й повертає два file descriptors:
+
+- `pipefd[0]` — **read end**, з якого дані читаються через `read()`;
+- `pipefd[1]` — **write end**, у який дані записуються через `write()`.
+
+Дані передаються лише в одному напрямку: усе, що потрапило у write end, читається з read end у тому самому порядку (FIFO). Pipe — не regular file: на диску він не зберігається, а існує як об'єкт у пам'яті ядра. Працювати з ним через `read()`/`write()` можна тому, що ці виклики приймають будь-який file descriptor, а не тільки файли.
+
+Результат `pipe_basic`:
 
 ```
-openat(AT_FDCWD, "source.txt", O_RDONLY) = 3
-openat(AT_FDCWD, "destination.txt", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 4
-read(3, "Operating Systems\nComputer Archi"..., 4096) = 40
-write(4, "Operating Systems\nComputer Archi"..., 40) = 40
-read(3, "", 4096) = 0
-close(3) = 0
-close(4) = 0
+Read end: 3
+Write end: 4
+Received: Hello through pipe!
 ```
 
-Відповідність коду: перший `openat` — це `open(argv[1], O_RDONLY)` (source, fd 3), другий — `open(argv[2], ...)` (destination, fd 4). `read` зчитав 40 bytes, `write` записав усі 40 у fd 4 (partial write не виник). Другий `read` повернув 0 (EOF), і цикл завершився. Наприкінці виконано два `close`.
+Оскільки дескриптори 0, 1 і 2 зайняті stdin/stdout/stderr, pipe отримав найменші вільні номери — 3 і 4. Тут один і той самий процес і пише, і читає, тож це лише перевірка того, як працює механізм.
 
-## 16. Повна схема data path
+## 2. Descriptor map для `pipe_processes.c`
+
+Відразу після `pipe()` (у strace це `pipe2([3, 4], 0)`):
 
 ```
-SOURCE FILE
-     │
-     │ read(source, buffer, 4096)
-     ▼
-════════════════════════════
-         Kernel
-════════════════════════════
-     │
-     ▼
-Process Virtual Memory
-     │
-     │ buffer[4096]
-     ▼
-════════════════════════════
-         Kernel
-════════════════════════════
-     │
-     │ write(destination, buffer, n)
-     ▼
-DESTINATION FILE
+Parent: 0,1,2 → terminal   3 → pipe READ   4 → pipe WRITE
 ```
 
-**Інтеграційне питання (`char buffer[4096]; read(fd, buffer, sizeof(buffer));`).** `buffer` — масив у virtual memory process (локальна змінна, розміщена у stack). Його адреса — virtual address, що складається з номера сторінки та offset, і MMU перетворює її на physical address. `fd` — число, яке є handle відкритого файлу в process. Виклик `read()` — це system call: керування переходить через межу user/kernel до kernel. Kernel за `fd` знаходить відкритий файл, виконує операцію I/O і копіює отримані дані в пам'ять процесу за virtual address `buffer`. Коли `read()` повертає керування, у `buffer` уже є дані, а повернене значення показує, скільки bytes прочитано (0 означає EOF).
+Після `fork()` child отримує **копії** цих дескрипторів, які посилаються на ті самі кінці pipe:
 
-## 17. Відповіді на контрольні питання
+```
+Parent                      Child
+3 → pipe READ               3 → pipe READ
+4 → pipe WRITE              4 → pipe WRITE
+```
 
-1. **Virtual address** — адреса, з якою працює програма в межах власного address space.
-2. **Physical address** вказує на фактичне місце в RAM. Virtual address перетворюється на physical за допомогою MMU та page table.
-3. **Virtual address space** — множина virtual addresses, доступних process, поділена на окремі області (code, data, heap, stack, libraries).
-4. Тому що кожен process має власний address space і власну таблицю відображення, тож однакове число відповідає різним physical сторінкам (у `fork_memory` з Lab 4 адреси збігалися, а значення відрізнялися).
-5. **Page** — блок virtual memory фіксованого розміру (у мене 4096 bytes).
-6. **Page frame** — блок physical RAM такого самого розміру, на який відображається page.
-7. **Page table** — структура, що встановлює відповідність між virtual pages і page frames.
-8. **MMU** — апаратний блок CPU, який перетворює virtual address на physical і перевіряє права доступу.
-9. **TLB** — невеликий кеш нещодавніх перетворень virtual → physical, завдяки якому не потрібно щоразу звертатися до page table.
-10. **TLB miss** — потрібного перетворення в TLB немає, і його беруть із page table (сама сторінка в пам'яті присутня). **Page fault** — потрібної сторінки в пам'яті немає або відображення недійсне, і керування переходить до OS.
-11. **Page fault** — виняток, що виникає, коли process звертається до сторінки, яка зараз недоступна (ще не завантажена, не виділена або доступ заборонено).
-12. Ні. Page fault під час першого звернення до щойно виділеної пам'яті (як у `heap_growth`) — нормальне явище: саме так OS виділяє physical RAM. Помилкою є fault, для якого не існує дійсного mapping (`SIGSEGV`).
-13. Кожен process має власний address space і не може звертатися до чужої пам'яті, якщо OS її не відобразила.
-14. `r` — читання, `w` — запис, `x` — виконання, `p` — private mapping.
-15. Тому що програма не повинна змінювати власні instructions — це захищає від помилок і атак.
-16. Тому що `malloc()` лише резервує virtual address space, а physical RAM виділяється під час першого звернення до сторінки (у моєму експерименті `VmRSS` зросла тільки після запису).
-17. **File descriptor** — невід'ємне ціле число, яке є handle відкритого файлу чи іншого I/O resource у process.
-18. **Pathname** — ім'я файлу у файловій системі. **File descriptor** — число, яке kernel повертає після `open()` для наступних `read`/`write`.
-19. 0 — stdin, 1 — stdout, 2 — stderr.
-20. `open()` відкриває файл за pathname і повертає file descriptor (або -1, якщо сталася помилка).
-21. `read()` повертає кількість прочитаних bytes, 0 у разі EOF і -1 у разі помилки.
-22. Кінець файлу (EOF): даних більше немає.
-23. `write()` повертає кількість записаних bytes або -1 у разі помилки.
-24. Тому що `write()` може записати менше, ніж було запитано, і тоді залишок потрібно дописати, інакше дані буде втрачено.
-25. **File offset** — поточна позиція у відкритому файлі, з якої почнеться наступний `read`/`write`. Після кожної операції вона зміщується.
-26. `lseek()` змінює file offset (наприклад, повертає його на початок через `SEEK_SET`).
-27. `FILE *` — структура C standard library з власним буфером, що обгортає file descriptor. File descriptor — низькорівневий handle, який видає kernel.
-28. Тому що stdio збирає вивід у власному буфері й записує його пізніше (у `buffering` літери ABC були записані одним `write` уже після D).
-29. **Buffering** — накопичення даних у буфері, щоб зменшити кількість дорогих system calls.
-30. `fflush()` скидає буфер потоку, тобто примусово записує накопичені дані.
-31. Тому що shell змінює ресурс, на який вказує fd 1 (або 2), а програма й надалі пише в той самий дескриптор.
-32. Тому що цикл `read`/`write` працює з bytes і не залежить від того, текст це чи executable.
-33. У virtual memory process (у `file_copy` це масив `buffer[4096]` у stack).
-34. Програма викликає `read(fd, buffer, n)` і через system call переходить у kernel; kernel за `fd` знаходить файл, виконує I/O і копіює дані у virtual memory процесу — в `buffer`. Отже, у процесі `fd` — це handle, `buffer` — virtual memory, а system call — міст між ними.
+Далі кожен процес закриває непотрібний йому кінець:
 
-## 18. Висновок
+```
+Parent: close(3)  (read end)      Parent залишає: 4 → pipe WRITE
+Child:  close(4)  (write end)     Child залишає:  3 → pipe READ
 
-У цій лабораторній роботі я переконався, що програма виводить саме virtual addresses і що їх можна знайти в `/proc/PID/maps` (code, heap, stack, libraries), де кожна область має свої права доступу. `malloc(100 MB)` збільшив `VmSize`, але `VmRSS` зросла лише після запису в сторінки — це наочно показує, що virtual memory відокремлена від physical RAM. Спроба записати дані за адресою 0 завершилася `SIGSEGV` завдяки memory protection. У другій частині я працював із file descriptors: `open()` повернув fd 3, `read()`/`write()`/`close()` склали повний цикл роботи з файлом, а file offset і `lseek()` показали, що позиція зберігається між викликами. Redirection змінив, куди спрямований fd 1, без жодних змін у коді, а експеримент із буферизацією показав, що `printf` і `write` працюють на різних рівнях. Власна програма `file_copy` з обробкою partial write успішно скопіювала і текстовий, і binary файл, поєднавши знання про virtual memory та file I/O.
+Parent ──write(4)──▶ [ PIPE ] ──read(3)──▶ Child
+```
+
+Програма вивела: `Child received: Message from parent`.
+
+## 3. Експеримент з незакритим descriptor (`pipe_no_close`)
+
+Child у циклі читає pipe, доки не отримає EOF. Я зібрав дві версії:
+
+- `pipe_no_close_ok` — child закриває свій `pipefd[1]`;
+- `pipe_no_close_hang` — child **не** закриває свій `pipefd[1]`.
+
+Результати:
+
+```
+--- З правильним close ---
+Child received: Message from parent
+Child: EOF reached
+exit: 0
+
+--- БЕЗ close у child ---
+Child received: Message from parent
+```
+
+Друга версія так і не завершилася: рядок `Child: EOF reached` не з'явився, а цикл `read()` завис. `ps` показав, що обидва процеси досі працюють:
+
+```
+PID   PPID STAT WCHAN    CMD
+4493  1507 S    do_wait   ./pipe_no_close_hang      (parent)
+4495  4493 S    pipe_read ./pipe_no_close_hang      (child)
+```
+
+- parent заблокований у `waitpid()` (`do_wait`) і чекає на child;
+- child заблокований у `read()` на pipe (`pipe_read`) і чекає на дані.
+
+Виходить взаємне очікування: parent чекає, поки child завершиться, а child чекає EOF, який ніколи не настане.
+
+Під час експерименту команда `pkill -x pipe_no_close_hang` не спрацювала: `pkill` попередив, що шаблон довший за 15 символів (ядро обрізає ім'я процесу), тому збігів не знайшлося, і обидва процеси продовжили працювати. Зрештою я зупинив їх командою `pkill -f pipe_no_close_hang`. Результат: ⟦вивід `ps` після `pkill -f`⟧.
+
+## 4. Чому pipe порожній ≠ EOF
+
+Те, що pipe порожній, ще не означає EOF. `read()` повертає 0 (EOF) лише тоді, коли **одночасно** виконуються дві умови:
+
+```
+pipe порожній  +  усі write ends закриті
+```
+
+Поки хоча б один write end десь залишається відкритим, ядро вважає, що в pipe ще можуть надійти дані, і `read()` блокується. У моєму експерименті таким «писачем» виявився сам child: після `fork()` у нього була власна копія `pipefd[1]`, яку він не закрив. Те, що parent закрив свою копію, нічого не змінює. Звідси правило: **кожен процес має закривати ті кінці pipe, якими не користується**.
+
+## 5. Короткий strace pipe experiment
+
+Команда: `strace -f -e trace=pipe,pipe2,clone,fork,vfork,read,write,close,wait4 ./pipe_processes`. Основні рядки (PID parent — 3976, child — 3977):
+
+```
+pipe2([3, 4], 0) = 0                                  ← створення pipe
+clone(... SIGCHLD) = 3977                             ← fork
+[pid 3976] close(3) = 0                               ← parent закриває read end
+[pid 3976] write(4, "Message from parent\n", 20) = 20 ← parent пише
+[pid 3977] close(4) = 0                               ← child закриває write end
+[pid 3976] close(4) = 0                               ← parent закриває write end
+[pid 3977] read(3, "Message from parent\n", 127) = 20 ← child читає
+[pid 3976] wait4(3977, ...                            ← parent чекає
+[pid 3977] write(1, "Child received: ...", 36) = 36   ← child виводить на екран
+[pid 3977] close(3) = 0
+[pid 3977] +++ exited with 0 +++
+<... wait4 resumed>NULL, 0, NULL) = 3977              ← parent дочекався
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=3977, ...} ---
+```
+
+У виводі присутні всі очікувані операції: `pipe2` → `clone` → `close` → `write` → `read` → `close` → `wait4`. Крім того, видно, що після завершення child ядро надіслало parent сигнал SIGCHLD.
+
+## 6. Що робить `dup2()`
+
+Після виклику `dup2(fd, STDOUT_FILENO)` дескриптор 1 починає посилатися на той самий об'єкт, що й `fd`. Попередній об'єкт дескриптора 1 (термінал) при цьому закривається.
+
+```
+До:                    Після dup2(fd, 1):         Після close(fd):
+fd 1 → terminal        fd 1 ─┐                    fd 1 → redirected.txt
+fd 3 → redirected.txt  fd 3 ─┴→ redirected.txt
+```
+
+Сам `printf()` не змінився: він так само пише у stdout, тобто в дескриптор 1. Змінилося тільки те, куди цей дескриптор веде. Результат `dup2_output`: на екрані нічого не з'явилося, а `cat redirected.txt` вивів `This goes to the file`.
+
+## 7. Descriptor map до і після redirection
+
+Для `redirect_exec.c` (child, що запускає `ls -l`):
+
+```
+Після fork (child):      Після open():           Після dup2(fd, 1) + close(fd):
+0 → terminal             0 → terminal            0 → terminal
+1 → terminal             1 → terminal            1 → ls-output.txt
+2 → terminal             2 → terminal            2 → terminal
+                         3 → ls-output.txt
+```
+
+Після `execvp("ls")` процес `ls` успадковує ці дескриптори й просто пише у fd 1, навіть не підозрюючи, що це файл. Результат: програма завершилася зі статусом 0, а у файлі `ls-output.txt` є `total 132` і перелік файлів.
+
+Цікавий момент: у самому `ls-output.txt` файл `ls-output.txt` має розмір **0**. Причина в тому, що child створив і відкрив цей файл **ще до** запуску `ls`, тому `ls` побачив його в каталозі, але даних там ще не було. Пізніше (у виводі `ls -l` з mini-shell) розмір того самого файлу вже становить 942 байти.
+
+## 8. Пояснення `ls -l | wc -l` (`pipeline.c`)
+
+Parent створює pipe, а потім двох children:
+
+- **Child 1:** `dup2(pipefd[1], STDOUT_FILENO)`, закриває `pipefd[0]` і `pipefd[1]`, запускає `ls -l`;
+- **Child 2:** `dup2(pipefd[0], STDIN_FILENO)`, закриває `pipefd[0]` і `pipefd[1]`, запускає `wc -l`;
+- **Parent:** закриває обидва кінці pipe й викликає `waitpid()` для кожного child.
+
+Результат: `./pipeline` вивів `17`, і команда `ls -l | wc -l` у звичайному shell також дала `17`. Результати однакові.
+
+## 9. Descriptor map pipeline
+
+```
+Перед dup2():
+Child 1: 0 → terminal   1 → terminal   3 → pipe READ   4 → pipe WRITE
+Child 2: 0 → terminal   1 → terminal   3 → pipe READ   4 → pipe WRITE
+
+Після dup2() і close():
+Child 1: 0 → terminal   1 → pipe WRITE
+Child 2: 0 → pipe READ  1 → terminal
+
+Після exec():
+ls (stdout) ──▶ [ PIPE ] ──▶ wc (stdin)
+```
+
+Parent закриває власні копії обох кінців. Якби він залишив write end відкритим, `wc` ніколи б не отримав EOF і чекав би нескінченно.
+
+## 10. Результати signal experiments
+
+**SIGINT (`signal_int`).** Сигнал я надсилав командою `kill -INT`, а не клавішами Ctrl+C, щоб керувати всім з одного терміналу:
+
+```
+SIGINT received
+SIGINT received
+--- процес ще живий? ---
+7792 S ./signal_int
+```
+
+Handler відпрацював двічі, а процес залишився живим (стан S — він очікує в `pause()`).
+
+**SIGKILL.** `kill -KILL` миттєво завершив процес, і handler при цьому не викликався:
+
+```
+[2]+ Killed ./signal_int
+exit status after SIGKILL: 137
+```
+
+Статус 137 = 128 + 9 (номер SIGKILL).
+
+**Спроба встановити handler (`sigaction_kill`):**
+
+```
+sigaction(SIGKILL) failed: Invalid argument
+sigaction(SIGTERM) succeeded
+```
+
+**SIGTERM між parent і child (`signal_parent_child`):**
+
+```
+--- default SIGTERM ---
+Child: PID=8848 waiting for signal
+Parent: sending SIGTERM to child 8848
+Parent: child killed by signal 15
+
+--- власний handler ---
+Child: PID=8909 waiting for signal
+Parent: sending SIGTERM to child 8909
+Child: SIGTERM received, exiting gracefully
+Parent: child exited with status 0
+```
+
+З поведінкою за замовчуванням child було вбито сигналом (`WIFSIGNALED`, сигнал 15). З власним handler child завершився сам зі статусом 0 (`WIFEXITED`). Отже, `kill(pid, SIGTERM)` означає не «знищити процес», а лише «надіслати йому SIGTERM», а подальше залежить від того, як процес цей signal обробляє.
+
+## 11. SIGINT, SIGTERM, SIGKILL, SIGCHLD
+
+| Signal | Звідки | Можна перехопити? | Default |
+|---|---|---|---|
+| SIGINT (2) | Ctrl+C у терміналі | так | завершити процес |
+| SIGTERM (15) | `kill pid`, ввічливе прохання завершитись | так | завершити процес |
+| SIGKILL (9) | `kill -KILL`, гарантоване знищення | **ні** | завершити процес |
+| SIGCHLD (17) | ядро → parent, коли child завершився | так | ігнорується |
+
+SIGKILL неможливо перехопити, заблокувати чи проігнорувати — інакше зупинити завислий процес було б неможливо. Експеримент це підтвердив: `sigaction(SIGKILL)` повернув `Invalid argument`. SIGCHLD я спостерігав у strace (`--- SIGCHLD ... CLD_EXITED ---`) у момент завершення child.
+
+## 12. Архітектура mini-shell
+
+```
+START → вивести "myshell> " → fgets() → tokenize (strtok) → розбір
+   │
+   ├── exit        → вихід з головного циклу (без fork)
+   ├── cd [dir]    → chdir() у самому shell (без fork)
+   ├── cmd [> file]→ fork → child: (SIG_DFL, open+dup2+close) → execvp ; parent: waitpid
+   └── cmd1 | cmd2 → pipe → fork ×2 → dup2 → close обох кінців → execvp ; parent: close обох + waitpid ×2
+   └→ наступний prompt
+```
+
+Основні функції:
+
+- `tokenize()` — розбиває рядок на токени за пробілами й табуляціями (`strtok`). Символи `|` і `>` мають бути відокремлені пробілами;
+- `parse_command()` — формує `argv` і розпізнає `> file`;
+- `child_restore_signals()` — у child повертає для SIGINT обробку `SIG_DFL`;
+- `child_redirect_output()` — виконує `open(O_WRONLY|O_CREAT|O_TRUNC)` → `dup2` → `close`;
+- `wait_for()` — викликає `waitpid()` і повторює виклик у разі `EINTR`;
+- `run_simple()` — виконує одну команду, можливо з `>`;
+- `run_pipeline()` — виконує дві команди, з'єднані pipe (`>` дозволено тільки для правої команди);
+- `main()` — вмикає ігнорування SIGINT і запускає цикл «prompt → читання → розбір → виконання».
+
+Крім того: довжину рядка обмежено 1024 символами, а кількість аргументів — 64; занадто довгий рядок відкидається з повідомленням; `system()` не використовується; команди з більш ніж одним `|` shell відхиляє з повідомленням.
+
+## 13. Чому `cd` це built-in
+
+`cd` змінює **поточну директорію того процесу**, який його виконує. Якби shell запускав `cd` через `fork` + `exec` (або `fork` + `chdir`), директорія змінилася б тільки в child, який одразу завершився б, а сам shell залишився б у попередній директорії. Тому `cd` shell виконує сам через `chdir()`, без `fork()`. Так само з `exit`: завершити shell може тільки сам shell.
+
+Перевірка (див. тест нижче): перед `cd /tmp` команда `pwd` показала `/workspaces/c-labs/labs/lab07-ipc-shell`, а після — `/tmp`.
+
+## 14. Результати redirection test
+
+Тест виконувався через `printf '...' | ./mini_shell`. Оскільки stdin тут не термінал, prompt `myshell> ` виводиться без переносу рядка й зливається з виводом команд — це лише особливість відображення, а не помилка:
+
+```
+myshell> echo test > test.txt
+myshell> cat test.txt
+test
+```
+
+Другий тест:
+
+```
+myshell> echo hello > output.txt
+myshell> cat output.txt
+hello
+```
+
+Файл створюється, `echo` нічого не виводить на екран (його stdout перенаправлено), а `cat` показує вміст файлу.
+
+## 15. Результати pipeline test
+
+```
+myshell> ls -l | wc -l
+11
+myshell> cat output.txt | grep hello
+hello
+```
+
+11 — це кількість рядків, які вивів `ls -l` у поточній директорії shell (на той момент це була `/tmp`, бо перед цим виконано `cd /tmp`). Команда `cat output.txt | grep hello` теж відпрацювала правильно.
+
+Перевірка обробки помилок (shell не завершується і знову виводить prompt):
+
+```
+myshell> no_such_command           → execvp: No such file or directory
+myshell> cd /no_such_dir           → cd: No such file or directory
+myshell> ls |                      → myshell: syntax error near '|'
+myshell> | wc -l                   → myshell: syntax error near '|'
+myshell> echo a | cat | cat        → myshell: only one pipe is supported
+```
+
+Після кожної помилки наступні команди (`echo shell-still-alive`, `echo after-cd-error`) виконувалися нормально.
+
+Результати решти кроків із завдання: `pwd` → `/workspaces/c-labs/labs/lab07-ipc-shell`, `ls -l` вивів перелік файлів, `echo Hello Systems` → `Hello Systems`, `cd /tmp` + `pwd` → `/tmp`, `exit` завершив роботу shell.
+
+## 16. Результат Ctrl+C test
+
+Інтерактивний запуск:
+
+```
+myshell> sleep 30
+^Cmyshell> sleep 30
+^Cmyshell> echo still-running
+still-running
+myshell> exit
+```
+
+Обидва рази `sleep 30` переривався відразу після Ctrl+C (а не через 30 секунд), shell при цьому продовжував працювати й одразу виводив новий prompt, а `echo still-running` виконався. Пояснення: shell встановлює для SIGINT `SIG_IGN`, а кожен child перед `execvp()` повертає `SIG_DFL`. Це необхідно, бо `SIG_IGN` (на відміну від власного handler) **успадковується після exec**, і без скидання `sleep` теж ігнорував би Ctrl+C. Термінал надсилає SIGINT усій foreground-групі: shell його ігнорує, а `sleep` завершується.
+
+## 17. Короткий аналіз strace mini-shell
+
+Команда: `printf 'echo hello > output.txt\nls | wc -l\nexit\n' | strace -f -e trace=process,pipe,pipe2,dup2,openat,close,read,write ./mini_shell`. Нижче лише ключові рядки.
+
+**`echo hello > output.txt`** (PID shell — 14503):
+
+```
+clone(...SIGCHLD) = 14504                               ← fork child
+wait4(14504, <unfinished ...>                           ← parent чекає
+[14504] openat(AT_FDCWD, "output.txt", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 3
+[14504] dup2(3, 1) = 1                                  ← stdout → файл
+[14504] execve("/usr/bin/echo", ["echo", "hello"], ...) = 0
+wait4 resumed ... WEXITSTATUS(s) == 0                   ← child завершився
+```
+
+Тут чітко простежується послідовність із коду: `fork` → `open` (дескриптор 3) → `dup2(3, 1)` → `execve`.
+
+Успішному `execve("/usr/bin/echo", ...)` передувало багато невдалих спроб `execve` з `ENOENT` для каталогів із `PATH` (`/vscode/...`, `/home/codespace/.local/bin/echo` тощо). Так працює `execvp()`: вона по черзі перебирає каталоги з `PATH`, доки не знайде виконуваний файл.
+
+**`ls | wc -l`:**
+
+```
+pipe2([3, 4], 0) = 0                                    ← створення pipe
+clone(...) = 14505                                      ← child 1 (ls)
+clone(...) = 14506                                      ← child 2 (wc)
+[14505] dup2(4, 1) = 1                                  ← stdout ls → pipe write
+[14506] dup2(3, 0) = 0                                  ← stdin wc ← pipe read
+[14505] execve("/usr/bin/ls", ["ls"], ...) = 0
+[14506] execve("/usr/bin/wc", ["wc", "-l"], ...) = 0
+[14505] write(1, "dup2_output\ndup2_output.c\n...", 390) = 390   ← ls пише у pipe
+[14506] read(0, "dup2_output\ndup2_output.c\n...", 16320) = 390   ← wc читає з pipe
+wait4(14505 ...) ... wait4(14506 ...)                    ← parent чекає обох
+```
+
+Видно, що `ls` записав у pipe 390 байтів, і `wc` прочитав зі свого stdin ті самі 390 байтів. Parent по черзі викликає `wait4` для обох children. (Виклики `close` не потрапили в мій фільтр `grep`, тож закриття зайвих кінців у цьому фрагменті не видно. Але те, що `wc` завершився, а shell не завис, свідчить, що зайві кінці закрито правильно.)
+
+## 18. Відповіді на контрольні питання
+
+1. **Що таке IPC?** Inter-Process Communication — механізми, за допомогою яких процеси обмінюються даними та сигналами (pipes, signals, shared memory, sockets тощо).
+2. **Що створює `pipe()`?** Однонаправлений буфер у ядрі й два file descriptors — для читання та для запису.
+3. **Що означає `pipefd[0]`?** Read end pipe — кінець, з якого читають.
+4. **Що означає `pipefd[1]`?** Write end pipe — кінець, у який пишуть.
+5. **Чому pipe можна використовувати через `read()`/`write()`?** Тому що pipe представлено звичайним file descriptor, а `read()` і `write()` працюють із будь-яким дескриптором, незалежно від того, що за ним стоїть (файл, термінал чи pipe).
+6. **Які descriptors отримує child після `fork()`?** Копії всіх відкритих дескрипторів parent (0, 1, 2 та обидва кінці pipe), що посилаються на ті самі об'єкти ядра.
+7. **Чому потрібно закривати unused pipe ends?** Щоб не залишалося зайвих копій write end (інакше EOF не настане), щоб не витрачати дескриптори даремно і щоб кожен процес виконував лише свою роль — читача або писача.
+8. **Коли `read()` із pipe повертає EOF?** Коли pipe порожній і всі write ends (в усіх процесах) закрито — тоді `read()` повертає 0.
+9. **Що може статися, якщо parent залишить write end відкритим?** Reader так і не отримає EOF і зависне в `read()`. У моєму експерименті саме так зависли parent і child.
+10. **Що робить `dup2()`?** `dup2(old, new)` змушує дескриптор `new` посилатися на той самий об'єкт, що й `old` (попередній `new` спершу закривається).
+11. **Як реалізується `>`?** У child перед `exec`: `open(file, O_WRONLY|O_CREAT|O_TRUNC)` → `dup2(fd, STDOUT_FILENO)` → `close(fd)` → `execvp()`.
+12. **Чому program не повинна знати, що її stdout redirected?** Тому що вона просто пише у fd 1, а що за ним стоїть (термінал, файл чи pipe), визначає shell ще до `exec`. Завдяки цьому програми стають універсальними.
+13. **Як побудувати `program1 | program2`?** `pipe()` → два `fork()` → у першому child `dup2(pipefd[1], 1)`, у другому `dup2(pipefd[0], 0)` → обидва закривають обидва кінці pipe → `execvp()`; parent закриває обидва кінці й чекає на обох.
+14. **Який descriptor першої program підключити до pipe?** stdout (fd 1) — до write end.
+15. **Який descriptor другої program підключити до pipe?** stdin (fd 0) — до read end.
+16. **Що таке signal?** Асинхронне повідомлення від ядра процесу про певну подію (Ctrl+C, завершення child, `kill`), яке процес обробляє за замовчуванням або через власний handler.
+17. **Чим signal відрізняється від pipe?** Signal передає лише номер події й надходить асинхронно, а pipe передає потік байтів, який процес читає тоді, коли йому потрібно.
+18. **Що робить `kill()`?** Надсилає процесу вказаний signal; сам по собі він не гарантує завершення — усе залежить від того, як signal буде оброблено.
+19. **Чим SIGTERM відрізняється від SIGKILL?** SIGTERM можна перехопити, що дає процесу змогу коректно завершитися, а SIGKILL неможливо ні перехопити, ні проігнорувати — процес знищує ядро.
+20. **Чому не можна catch SIGKILL?** Щоб адміністратор і ядро завжди мали гарантований спосіб зупинити процес. У моїй перевірці `sigaction(SIGKILL)` повернув `Invalid argument`.
+21. **Що таке SIGINT?** Signal переривання, який термінал надсилає foreground-процесам після натискання Ctrl+C; за замовчуванням він завершує процес.
+22. **Чому `printf()` не є хорошим вибором для signal handler?** Тому що `printf` використовує внутрішні буфери та блокування; якщо signal перервав програму посеред `printf` чи `malloc`, повторний виклик із handler може пошкодити стан або спричинити зависання.
+23. **Що таке async-signal-safe function?** Функція, яку безпечно викликати із signal handler, навіть якщо signal перервав виконання іншої функції (наприклад, `write()`, `_exit()`).
+24. **Чому shell є user-space program, а не частиною kernel?** Тому що shell не робить нічого, що не можна зробити через системні виклики: він читає введення й викликає `fork`/`exec`/`wait`/`pipe`/`dup2`. Це звичайна програма, яку можна замінити іншою (bash, sh, мій mini-shell).
+25. **Що робить `fork()` у shell?** Створює копію процесу shell (child), у якій можна налаштувати дескриптори й запустити іншу програму, не зачіпаючи сам shell.
+26. **Що робить `exec()`?** Замінює код і дані поточного процесу новою програмою; PID і відкриті дескриптори при цьому зберігаються, а після успішного `exec` попередній код більше не виконується.
+27. **Для чого потрібен `waitpid()`?** Щоб shell дочекався завершення child перед наступним prompt і прибрав запис про нього, не залишивши zombie.
+28. **Чому `cd` має бути built-in?** Тому що поточна директорія — це властивість процесу, і її зміна в child не вплине на shell (див. розділ 13).
+29. **Чому `exit` має виконуватися самим shell?** Тому що завершується той процес, який виконує команду; якби `exit` виконувався в child, завершився б тільки child, а shell продовжив би роботу.
+30. **Чому `system()` не підходить?** Тому що `system()` запускає ще один shell (`/bin/sh -c`) і приховує саме ті механізми (`fork`, `exec`, `pipe`, `dup2`), які потрібно було вивчити.
+31. **Що відбувається з file descriptors після `exec()`?** Вони залишаються відкритими (крім позначених `O_CLOEXEC`), тож redirection, налаштований перед `exec`, діє і в новій програмі. Signal handlers скидаються до default, а `SIG_IGN` зберігається (саме тому mini-shell у child повертає для SIGINT `SIG_DFL`).
+32. **Як `fork()`, `pipe()` і `dup2()` разом створюють pipeline?** `pipe()` створює два кінці, `fork()` породжує два дочірні процеси, які їх успадковують, `dup2()` під'єднує кінці до stdin/stdout, а `exec()` запускає програми, що просто читають зі stdin і пишуть у stdout.
+33. **Чому pipeline processes можуть виконуватися concurrently?** Тому що це окремі процеси, створені заздалегідь, і ядро планує їх незалежно (на кількох ядрах — справді паралельно). Pipe має буфер: писач блокується, коли буфер заповнений, а читач — коли він порожній.
+34. **Що відбувається, якщо reader pipe завершився, а writer продовжує писати?** Якщо в pipe пишуть, коли reader уже немає, ядро надсилає writer сигнал SIGPIPE (за замовчуванням він завершує процес); якщо SIGPIPE ігнорується, `write()` повертає помилку `EPIPE`.
+35. **Які ресурси повинен закривати parent після створення pipeline?** Обидва кінці pipe (`pipefd[0]` і `pipefd[1]`), після чого викликати `waitpid()` для обох children.
+
+## 19. Висновок
+
+У цій лабораторній роботі я поєднав у одній програмі все, що вивчав раніше. Я переконався, що pipe — це об'єкт ядра, який з'єднує два процеси за допомогою пари дескрипторів. Експеримент із незакритим write end показав, що EOF настає лише після закриття всіх писачів: у моєму випадку parent і child зависли, бо child утримував власну копію `pipefd[1]`. Redirection через `dup2()` не змінює саму програму — змінюється лише те, куди ведуть fd 0/1/2, і ці зміни зберігаються після `exec()`. Pipeline складається з `pipe()`, двох `fork()`, `dup2()`, `exec()` і закриття зайвих кінців.
+
+Експерименти із signals показали, що `kill()` тільки надсилає signal, а результат залежить від того, як його оброблено: SIGTERM за замовчуванням убиває child, власний handler дає змогу завершитися зі статусом 0, а SIGKILL перехопити неможливо взагалі. Під час написання mini-shell довелося врахувати, що `SIG_IGN` зберігається після `exec()`, тому child перед запуском команди повертає SIGINT до поведінки за замовчуванням.
+
+У strace я побачив ті самі кроки, що закладені в коді mini-shell: `clone` → `openat` → `dup2` → `execve` для redirection і `pipe2` → два `clone` → `dup2(4,1)`/`dup2(3,0)` → `execve` → `wait4` для pipeline. Це підтвердило, що в shell немає нічого магічного — він побудований зі звичайних системних викликів. Mini-shell підтримує зовнішні команди, `cd`, `exit`, `>`, один pipe і Ctrl+C, а в разі помилок (`execvp`, `chdir`, синтаксис) продовжує працювати.
