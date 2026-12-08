@@ -160,7 +160,6 @@ read(3, "", 4096) = 0                                        // EOF → break
 close(3) = 0
 close(4) = 0
 ```
-
 14. Data path
 ```
 SOURCE FILE
