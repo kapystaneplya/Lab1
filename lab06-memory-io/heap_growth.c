@@ -17,8 +17,8 @@ int main(void)
 
     printf("Allocated %zu bytes\n", size);
     printf("Address: %p\n", (void *)memory);
+
     printf("Press Enter to touch memory...\n");
-    fflush(stdout);
     getchar();
 
     for (size_t i = 0; i < size; i += 4096) {
@@ -26,7 +26,6 @@ int main(void)
     }
 
     printf("Memory touched. Press Enter to exit...\n");
-    fflush(stdout);
     getchar();
 
     free(memory);

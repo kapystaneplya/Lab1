@@ -18,7 +18,11 @@ int main(void)
 
     if (n1 > 0) {
         buffer[n1] = '\0';
-        printf("First: [%s]\n", buffer);
+        printf("First:  [%s]\n", buffer);
+    }
+
+    if (lseek(fd, 0, SEEK_SET) == -1) {
+        perror("lseek");
     }
 
     ssize_t n2 = read(fd, buffer, 5);

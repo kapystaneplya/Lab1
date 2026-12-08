@@ -16,11 +16,11 @@ int main(void)
 
     *dynamic = 30;
 
-    printf("PID: %d\n", getpid());
-    printf("main: %p\n", (void *)main);
+    printf("PID:    %d\n", getpid());
+    printf("main:   %p\n", (void *)main);
     printf("global: %p\n", (void *)&global_value);
-    printf("heap: %p\n", (void *)dynamic);
-    printf("stack: %p\n", (void *)&local);
+    printf("heap:   %p\n", (void *)dynamic);
+    printf("stack:  %p\n", (void *)&local);
     fflush(stdout);
 
     sleep(60);

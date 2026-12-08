@@ -7,7 +7,12 @@ int main(void)
     printf("B");
     printf("C");
 
-    write(STDOUT_FILENO, "D", 1);
+    fflush(stdout);
+
+    if (write(STDOUT_FILENO, "D", 1) == -1) {
+        perror("write");
+        return 1;
+    }
 
     return 0;
 }

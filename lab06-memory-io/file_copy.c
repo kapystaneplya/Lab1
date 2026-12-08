@@ -2,9 +2,30 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define BUFFER_SIZE 4096
+
+static int write_all(int fd, const char *buffer, size_t count)
+{
+    size_t total = 0;
+
+    while (total < count) {
+        ssize_t written = write(fd, buffer + total, count - total);
+
+        if (written == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+
+        total += (size_t)written;
+    }
+
+    return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -20,7 +41,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    int destination = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int destination = open(argv[2], O_WRONLY | O_CREAT, 0644);
 
     if (destination == -1) {
         perror("open destination");
@@ -28,11 +49,37 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    char buffer[BUFFER_SIZE];
+    struct stat in, out;
+
+    if (fstat(source, &in) == -1 || fstat(destination, &out) == -1) {
+        perror("fstat");
+        close(source);
+        close(destination);
+        return EXIT_FAILURE;
+    }
+
+    if (in.st_dev == out.st_dev && in.st_ino == out.st_ino) {
+        fprintf(stderr, "source and destination are the same file\n");
+        close(source);
+        close(destination);
+        return EXIT_FAILURE;
+    }
+
     int status = EXIT_SUCCESS;
 
-    for (;;) {
+    if (S_ISREG(out.st_mode) && ftruncate(destination, 0) == -1) {
+        perror("ftruncate");
+        status = EXIT_FAILURE;
+    }
+
+    char buffer[BUFFER_SIZE];
+
+    while (status == EXIT_SUCCESS) {
         ssize_t bytes_read = read(source, buffer, sizeof(buffer));
+
+        if (bytes_read == 0) {
+            break;
+        }
 
         if (bytes_read == -1) {
             if (errno == EINTR) {
@@ -40,34 +87,9 @@ int main(int argc, char *argv[])
             }
             perror("read");
             status = EXIT_FAILURE;
-            break;
-        }
-
-        if (bytes_read == 0) {
-            break;
-        }
-
-        ssize_t total_written = 0;
-
-        while (total_written < bytes_read) {
-            ssize_t written = write(destination,
-                                    buffer + total_written,
-                                    (size_t)(bytes_read - total_written));
-
-            if (written == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("write");
-                status = EXIT_FAILURE;
-                break;
-            }
-
-            total_written += written;
-        }
-
-        if (status == EXIT_FAILURE) {
-            break;
+        } else if (write_all(destination, buffer, (size_t)bytes_read) == -1) {
+            perror("write");
+            status = EXIT_FAILURE;
         }
     }
 
@@ -83,3 +105,5 @@ int main(int argc, char *argv[])
 
     return status;
 }
+
+

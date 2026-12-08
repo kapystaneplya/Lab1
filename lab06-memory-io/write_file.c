@@ -24,7 +24,7 @@ int main(void)
     }
 
     printf("Requested: %zu bytes\n", strlen(message));
-    printf("Written: %zd bytes\n", written);
+    printf("Written:   %zd bytes\n", written);
 
     if (close(fd) == -1) {
         perror("close");
@@ -33,3 +33,4 @@ int main(void)
 
     return EXIT_SUCCESS;
 }
+
